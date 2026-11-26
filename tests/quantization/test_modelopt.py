@@ -1838,6 +1838,41 @@ def test_modelopt_fp8_pb_wo_rejects_non_128_input():
         )
 
 
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+@pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
+@pytest.mark.parametrize("rank", [2, 4])
+def test_modelopt_fp8_pb_wo_loads_both_scale_conventions(monkeypatch, scale_name, rank):
+    """ModelOpt exports FP8_PB_WO block scales either as rank-4 `weight_scale`
+    or as rank-2 `weight_scale_inv` (#54126). Both load by name into a fused
+    layer and end up as the same rank-2 `weight_scale`."""
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.model_executor.layers.quantization import modelopt as mo
+
+    monkeypatch.setattr(mo, "init_fp8_linear_kernel", lambda **kwargs: Mock())
+    monkeypatch.setattr(mo, "expose_input_quant_key", lambda layer, k: None)
+    config = ModelOptFp8Config(
+        quant_method="FP8_PB_WO",
+        is_checkpoint_fp8_serialized=True,
+        kv_cache_quant_method=None,
+        exclude_modules=[],
+    )
+    linear = MergedColumnParallelLinear(
+        256, [128, 256], bias=False, quant_config=config, disable_tp=True
+    )
+    gate, up = torch.rand(1, 2), torch.rand(2, 2)
+    weights = []
+    for shard_id, scale in enumerate((gate, up)):
+        loaded = scale if rank == 2 else scale[:, None, :, None].clone()
+        loaded.shard_id = shard_id
+        weights.append((scale_name, loaded))
+    list(linear.load_weights(weights))
+    linear.quant_method.process_weights_after_loading(linear)
+
+    torch.testing.assert_close(linear.weight_scale, torch.cat([gate, up]))
+    assert not hasattr(linear, "weight_scale_inv")
+
+
 def _iq2_xs_moe_config(tp_size=1, tp_rank=0):
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 

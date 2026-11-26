@@ -2846,10 +2846,21 @@ class KFp8StaticChannel(QuantKeyScheme):
 
 class KFp8Block128(QuantKeyScheme):
     """128x128 block-static FP8 weight ('PbWo'). Weight-role only. ModelOpt
-    exports the scale 4-D [out_blk,1,in_blk,1]; process squeezes to 2-D.
+    exports the scale either as 4-D `weight_scale` `[out_blk,1,in_blk,1]` or as
+    2-D `weight_scale_inv` `[out_blk,in_blk]` (the DeepSeek convention, not a
+    reciprocal); both load into 4-D and process squeezes to 2-D `weight_scale`.
     No transpose (block kernel keeps [out,in])."""
 
     key = kFp8Static128BlockSym
+
+    @staticmethod
+    def _rank4_scale_loader(wl: Callable) -> Callable:
+        def loader(param, loaded_weight, *args, **kwargs):
+            if loaded_weight.dim() == 2:
+                loaded_weight = loaded_weight[:, None, :, None]
+            return wl(param, loaded_weight, *args, **kwargs)
+
+        return loader
 
     def create_weights(self, layer, role, ctx, shapes, wl) -> None:
         if role is not WEIGHT:
@@ -2874,23 +2885,32 @@ class KFp8Block128(QuantKeyScheme):
             output_dim=0,
         )
         ob, ib = cdiv(out, 128), in_ // 128
-        self.register_params(
-            layer,
-            "weight_scale",
-            (ob, 1, ib, 1),
-            torch.float32,
-            BlockQuantScaleParameter,
-            wl,
-            input_dim=2,
-            output_dim=0,
-            init=FP8_SCALE_SENTINEL,
-        )
+        scale_loader = self._rank4_scale_loader(wl)
+        # Distinct storage per name: named_parameters() drops shared aliases,
+        # so one object under both names would hide `weight_scale_inv`.
+        for name in ("weight_scale", "weight_scale_inv"):
+            self.register_params(
+                layer,
+                name,
+                (ob, 1, ib, 1),
+                torch.float32,
+                BlockQuantScaleParameter,
+                scale_loader,
+                input_dim=2,
+                output_dim=0,
+                init=FP8_SCALE_SENTINEL,
+            )
         layer.weight_block_size = [128, 128]
 
     def process(self, layer, role) -> None:
         if role is not WEIGHT:
             self.reject(role)
         s = layer.weight_scale.data
+        # Block kernels read `weight_scale_inv` by name when it exists, so keep
+        # only `weight_scale`, taking the data from whichever name was loaded.
+        inv = layer._parameters.pop("weight_scale_inv", None)
+        if inv is not None and not (inv.data == FP8_SCALE_SENTINEL).all():
+            s = inv.data
         if s.dim() == 4:
             s = s.squeeze(1).squeeze(-1)  # [ob,1,ib,1] -> [ob,ib]
         elif s.dim() != 2:
@@ -3348,6 +3368,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             if self.spec.weight in (kFp8StaticTensorSym, kFp8StaticChannelSym):
                 layer.processed_weight_dims = (0, 1)
             elif self.spec.weight == kFp8Static128BlockSym:
+                layer._parameters.pop("weight_scale_inv", None)  # see KFp8Block128
                 logical_out = layer.output_size_per_partition
                 if logical_out % 128:
                     layer._pbwo_logical_out = logical_out
